@@ -1,0 +1,77 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: ai-gateway-webflux-guard
+  codec:
+    # 与 ai.security.max-request-body-bytes (2MB) 对齐，避免 AiProxyController @RequestBody byte[] 触发默认 256KB 限制
+    max-in-memory-size: 2MB
+  r2dbc:
+    # 本地/测试默认使用 H2 PostgreSQL 兼容模式开箱即用；生产环境请切换为下方 PostgreSQL 配置
+    url: r2dbc:h2:mem:///ai_security_audit;DB_CLOSE_DELAY=-1;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH
+    username: sa
+    password: ""
+    # 生产环境 PostgreSQL R2DBC 配置示例:
+    #url: r2dbc:postgresql://127.0.0.1:5434/ai_gateway
+    #username: spec
+    #password: 123456
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+
+ai:
+  gateway:
+    # 下游大模型服务地址 (支持 OpenAI 兼容接口: DeepSeek / Qwen / vLLM / Ollama 等)
+    upstream-base-url: http://localhost:11434
+    connect-timeout-ms: 5000
+    response-timeout-ms: 60000
+
+  security:
+    enabled: true
+    # 需要执行安全拦截的 API 路径前缀
+    intercept-paths:
+      - /v1/chat/completions
+      - /v1/completions
+    max-request-body-bytes: 2097152 # 2MB
+    # L1 敏感信息处置策略: MASK (脱敏改写后放行) | BLOCK (直接阻断)
+    pii-input-action: MASK
+    pii-output-action: MASK
+    # L2 语义安全小模型服务配置 (对接 Python FastAPI server.py)
+    guard-service:
+      enabled: true
+      url: http://localhost:8000/v1/security/evaluate
+      timeout-ms: 200
+      block-threshold: 0.65
+      review-threshold: 0.45
+      # 逃生模式: FAIL_OPEN (检测服务异常时旁路放行+仅保留L1) | FAIL_SAFE (严格阻断)
+      fallback-mode: FAIL_OPEN
+    # L3 指令特权封装 (OpenAI Instruction Hierarchy)
+    instruction-hierarchy:
+      enabled: true
+    # 流式响应滑动窗口配置
+    stream-audit:
+      max-window-chars: 40
+      overlap-tail-chars: 18
+    # 审计落库与国密 SM4 配置
+    audit:
+      # true: 记录所有拦截/脱敏/阻断事件; false: 仅记录拦截和脱敏事件
+      audit-pass-requests: false
+      batch-size: 50
+      batch-timeout-ms: 1000
+      # 有界背压缓冲队列上限，防止数据库长期不可用导致 OOM
+      max-queue-capacity: 10000
+      # 16字节 (128位) Hex 密钥，生产环境请通过 KMS/环境变量注入
+      sm4-hex-key: "0123456789abcdeffedcba9876543210"
+    # 管理端点 (/admin/**) 鉴权配置；生产环境请通过环境变量 AI_ADMIN_TOKEN 注入高强度密钥
+    admin:
+      auth-enabled: true
+      api-token: ${AI_ADMIN_TOKEN:change-me-admin-token-2026}
+    # 自定义敏感词黑名单 (支持热更新扩展)
+    custom-block-words:
+      - 内部机密薪酬表
+      - 核心算法源码导出
+    custom-mask-words:
+      - 机密项目代号X
+      - 内部测试密码
