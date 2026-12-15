@@ -32,9 +32,13 @@ public class WebClientConfig {
 
     @Bean("securityGuardWebClient")
     public WebClient securityGuardWebClient(AiSecurityProperties properties) {
+        long maxTimeoutMs = Math.max(
+                properties.getGuardService().getTimeoutMs(),
+                properties.getOutputGuardService().getTimeoutMs()
+        );
         HttpClient httpClient = HttpClient.create()
-                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 150)
-                .responseTimeout(Duration.ofMillis(properties.getGuardService().getTimeoutMs() + 50));
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 200)
+                .responseTimeout(Duration.ofMillis(maxTimeoutMs + 100));
 
         return WebClient.builder()
                 .clientConnector(new ReactorClientHttpConnector(httpClient))

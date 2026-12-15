@@ -2,10 +2,12 @@ package com.enterprise.ai.gateway.filter;
 
 import com.enterprise.ai.gateway.audit.AuditLogService;
 import com.enterprise.ai.gateway.config.AiSecurityProperties;
+import com.enterprise.ai.gateway.engine.OutputSecurityEvaluationClient;
 import com.enterprise.ai.gateway.engine.PiiDetectorAndRuleEngine;
 import com.enterprise.ai.gateway.model.CheckResult;
 import com.enterprise.ai.gateway.model.SecurityAuditContext;
 import com.enterprise.ai.gateway.model.SecurityAuditEvent;
+import com.enterprise.ai.gateway.model.SecurityEvalResult;
 import org.reactivestreams.Publisher;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
@@ -27,15 +29,14 @@ import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 
 /**
  * 响应侧安全审计与改写过滤器 (纯 Spring WebFlux WebFilter)
  * 同时支持：
- * 1. 流式响应 (text/event-stream)：通过 SseStreamProcessor 滑动窗口实时脱敏替换与熔断断流
- * 2. 非流式响应 (application/json)：完整解析并改写 choices[0].message.content / choices[0].text
+ * 1. 流式响应 (text/event-stream)：通过 SseStreamProcessor 滑动窗口实时脱敏 + 句末异步输出安全模型复核与熔断断流
+ * 2. 非流式响应 (application/json)：L1 确定性规则 + L2 输出侧安全模型异步完整审核与改写
  * 3. 将输入+输出完整关联后异步写入安全审计日志表
  */
 @Component
@@ -46,15 +47,18 @@ public class ResponseSecurityWebFilter implements WebFilter {
 
     private final AiSecurityProperties properties;
     private final PiiDetectorAndRuleEngine ruleEngine;
+    private final OutputSecurityEvaluationClient outputEvalClient;
     private final AuditLogService auditLogService;
     private final ObjectMapper objectMapper;
 
     public ResponseSecurityWebFilter(AiSecurityProperties properties,
                                      PiiDetectorAndRuleEngine ruleEngine,
+                                     OutputSecurityEvaluationClient outputEvalClient,
                                      AuditLogService auditLogService,
                                      ObjectMapper objectMapper) {
         this.properties = properties;
         this.ruleEngine = ruleEngine;
+        this.outputEvalClient = outputEvalClient;
         this.auditLogService = auditLogService;
         this.objectMapper = objectMapper;
     }
@@ -86,7 +90,8 @@ public class ResponseSecurityWebFilter implements WebFilter {
                     Flux<DataBuffer> processedStream = Flux.from(body)
                             .cast(DataBuffer.class)
                             .transform(new SseStreamProcessor(
-                                    ruleEngine, auditLogService, objectMapper, bufferFactory, auditCtx, properties));
+                                    ruleEngine, outputEvalClient, auditLogService,
+                                    objectMapper, bufferFactory, auditCtx, properties));
                     return super.writeWith(processedStream);
                 }
 
@@ -98,10 +103,12 @@ public class ResponseSecurityWebFilter implements WebFilter {
                                 dataBuffer.read(rawBytes);
                                 DataBufferUtils.release(dataBuffer);
 
-                                byte[] finalBytes = inspectAndRewriteJsonResponse(rawBytes, auditCtx);
-                                getHeaders().remove(HttpHeaders.TRANSFER_ENCODING);
-                                getHeaders().setContentLength(finalBytes.length);
-                                return super.writeWith(Mono.just(bufferFactory.wrap(finalBytes)));
+                                return inspectAndRewriteJsonResponseAsync(rawBytes, auditCtx)
+                                        .flatMap(finalBytes -> {
+                                            getHeaders().remove(HttpHeaders.TRANSFER_ENCODING);
+                                            getHeaders().setContentLength(finalBytes.length);
+                                            return super.writeWith(Mono.just(bufferFactory.wrap(finalBytes)));
+                                        });
                             });
                 }
 
@@ -117,40 +124,87 @@ public class ResponseSecurityWebFilter implements WebFilter {
         return chain.filter(exchange.mutate().response(decoratedResponse).build());
     }
 
-    private byte[] inspectAndRewriteJsonResponse(byte[] rawBytes, SecurityAuditContext auditCtx) {
+    private Mono<byte[]> inspectAndRewriteJsonResponseAsync(byte[] rawBytes, SecurityAuditContext auditCtx) {
         if (rawBytes.length == 0) {
-            return rawBytes;
+            return Mono.just(rawBytes);
         }
+        ObjectNode rootObj;
+        String originalContent;
         try {
             JsonNode root = objectMapper.readTree(rawBytes);
-            if (!(root instanceof ObjectNode rootObj)) {
-                return rawBytes;
+            if (!(root instanceof ObjectNode obj)) {
+                return Mono.just(rawBytes);
             }
-
-            String originalContent = extractResponseContent(rootObj);
-            if (originalContent == null || originalContent.isEmpty()) {
-                publishNonStreamAudit(auditCtx, "", "", false, false, null);
-                return rawBytes;
-            }
-
-            CheckResult result = ruleEngine.checkOutput(originalContent);
-            if (result.isBlocked()) {
-                replaceResponseContent(rootObj, BLOCK_RESPONSE_TEXT, "content_filter");
-                publishNonStreamAudit(auditCtx, originalContent, BLOCK_RESPONSE_TEXT, false, true, result);
-                return objectMapper.writeValueAsBytes(rootObj);
-            }
-
-            if (result.isMasked()) {
-                String masked = result.getMaskedText();
-                replaceResponseContent(rootObj, masked, null);
-                publishNonStreamAudit(auditCtx, originalContent, masked, true, false, result);
-                return objectMapper.writeValueAsBytes(rootObj);
-            }
-
-            publishNonStreamAudit(auditCtx, originalContent, originalContent, false, false, null);
-            return rawBytes;
+            rootObj = obj;
+            originalContent = extractResponseContent(rootObj);
         } catch (Exception e) {
-            return rawBytes;
+            return Mono.just(rawBytes);
+        }
+
+        if (originalContent == null || originalContent.isEmpty()) {
+            publishNonStreamAudit(auditCtx, "", "", false, false, null, null);
+            return Mono.just(rawBytes);
+        }
+
+        // 1. L1 确定性规则与 PII 检测
+        CheckResult l1Result = ruleEngine.checkOutput(originalContent);
+        if (l1Result.isBlocked()) {
+            replaceResponseContent(rootObj, BLOCK_RESPONSE_TEXT, "content_filter");
+            publishNonStreamAudit(auditCtx, originalContent, BLOCK_RESPONSE_TEXT, false, true, l1Result, null);
+            return Mono.just(safeWriteBytes(rootObj, rawBytes));
+        }
+
+        String textAfterL1 = l1Result.isMasked() ? l1Result.getMaskedText() : originalContent;
+
+        // 2. L2 输出侧异步安全模型完整审核
+        if (outputEvalClient == null || !properties.getOutputGuardService().isEnabled()) {
+            if (l1Result.isMasked()) {
+                replaceResponseContent(rootObj, textAfterL1, null);
+                publishNonStreamAudit(auditCtx, originalContent, textAfterL1, true, false, l1Result, null);
+                return Mono.just(safeWriteBytes(rootObj, rawBytes));
+            }
+            publishNonStreamAudit(auditCtx, originalContent, originalContent, false, false, null, null);
+            return Mono.just(rawBytes);
+        }
+
+        return outputEvalClient.evaluateOutputAsync(auditCtx.getTraceId(), textAfterL1, auditCtx.getOriginalPrompt())
+                .map(l2Result -> {
+                    if (l2Result.isBlocked()) {
+                        replaceResponseContent(rootObj, BLOCK_RESPONSE_TEXT, "content_filter");
+                        publishNonStreamAudit(auditCtx, originalContent, BLOCK_RESPONSE_TEXT,
+                                l1Result.isMasked(), true, l1Result, l2Result);
+                        return safeWriteBytes(rootObj, rawBytes);
+                    }
+
+                    String finalText = textAfterL1;
+                    boolean l2Masked = false;
+                    if (l2Result.isReviewOrMask()
+                            && l2Result.getMaskedText() != null
+                            && !l2Result.getMaskedText().isBlank()
+                            && !l2Result.getMaskedText().equals(textAfterL1)) {
+                        finalText = l2Result.getMaskedText();
+                        l2Masked = true;
+                    }
+
+                    boolean anyOutputMasked = l1Result.isMasked() || l2Masked;
+                    if (anyOutputMasked) {
+                        replaceResponseContent(rootObj, finalText, null);
+                        publishNonStreamAudit(auditCtx, originalContent, finalText,
+                                true, false, l1Result, l2Masked ? l2Result : null);
+                        return safeWriteBytes(rootObj, rawBytes);
+                    }
+
+                    publishNonStreamAudit(auditCtx, originalContent, originalContent,
+                            false, false, null, l2Result.isFailOpenTriggered() ? l2Result : null);
+                    return rawBytes;
+                });
+    }
+
+    private byte[] safeWriteBytes(ObjectNode rootObj, byte[] fallback) {
+        try {
+            return objectMapper.writeValueAsBytes(rootObj);
+        } catch (Exception e) {
+            return fallback;
         }
     }
 
@@ -189,27 +243,45 @@ public class ResponseSecurityWebFilter implements WebFilter {
                                         String maskedResp,
                                         boolean outputMasked,
                                         boolean outputBlocked,
-                                        CheckResult outputResult) {
+                                        CheckResult l1Result,
+                                        SecurityEvalResult l2Result) {
         String disposition = ctx.getDisposition();
         String hitStage = ctx.getHitStage();
         double riskScore = ctx.getInputRiskScore();
         List<String> riskCodes = ctx.getRiskCodes();
         String category = ctx.getCategory();
 
-        if (outputBlocked && outputResult != null) {
+        if (outputBlocked) {
             disposition = "BLOCKED";
-            hitStage = "OUTPUT_JSON";
-            riskScore = Math.max(riskScore, outputResult.getRiskScore());
-            riskCodes = outputResult.getRiskCodes();
-            category = outputResult.getCategory();
-        } else if (outputMasked && outputResult != null) {
+            if (l2Result != null && l2Result.isBlocked()) {
+                hitStage = "OUTPUT_L2_JSON";
+                riskScore = Math.max(riskScore, l2Result.getRiskScore());
+                riskCodes = l2Result.toRiskCodes();
+                category = l2Result.getCategory();
+            } else if (l1Result != null) {
+                hitStage = "OUTPUT_JSON";
+                riskScore = Math.max(riskScore, l1Result.getRiskScore());
+                riskCodes = l1Result.getRiskCodes();
+                category = l1Result.getCategory();
+            }
+        } else if (outputMasked) {
             if (!"BLOCKED".equals(disposition)) {
                 disposition = "MASKED";
             }
-            hitStage = ctx.isInputMasked() ? "INPUT_AND_OUTPUT_JSON" : "OUTPUT_JSON";
-            riskScore = Math.max(riskScore, outputResult.getRiskScore());
-            riskCodes = outputResult.getRiskCodes();
-            category = outputResult.getCategory();
+            if (l2Result != null && l2Result.isReviewOrMask()) {
+                hitStage = ctx.isInputMasked() ? "INPUT_AND_OUTPUT_L2_JSON" : "OUTPUT_L2_JSON";
+                riskScore = Math.max(riskScore, l2Result.getRiskScore());
+                riskCodes = l2Result.toRiskCodes();
+                category = l2Result.getCategory();
+            } else if (l1Result != null) {
+                hitStage = ctx.isInputMasked() ? "INPUT_AND_OUTPUT_JSON" : "OUTPUT_JSON";
+                riskScore = Math.max(riskScore, l1Result.getRiskScore());
+                riskCodes = l1Result.getRiskCodes();
+                category = l1Result.getCategory();
+            }
+        } else if (l2Result != null && l2Result.isFailOpenTriggered() && "PASS".equals(disposition)) {
+            disposition = "FAIL_OPEN";
+            hitStage = "OUTPUT_L2_FALLBACK";
         }
 
         long gatewayMs = (System.nanoTime() - ctx.getStartTimeNanos()) / 1_000_000;

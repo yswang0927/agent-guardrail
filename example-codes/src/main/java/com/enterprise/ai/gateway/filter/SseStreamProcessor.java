@@ -2,14 +2,17 @@ package com.enterprise.ai.gateway.filter;
 
 import com.enterprise.ai.gateway.audit.AuditLogService;
 import com.enterprise.ai.gateway.config.AiSecurityProperties;
+import com.enterprise.ai.gateway.engine.OutputSecurityEvaluationClient;
 import com.enterprise.ai.gateway.engine.PiiDetectorAndRuleEngine;
 import com.enterprise.ai.gateway.model.CheckResult;
 import com.enterprise.ai.gateway.model.SecurityAuditContext;
 import com.enterprise.ai.gateway.model.SecurityAuditEvent;
+import com.enterprise.ai.gateway.model.SecurityEvalResult;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferFactory;
 import org.springframework.core.io.buffer.DataBufferUtils;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -25,9 +28,9 @@ import java.util.function.Function;
 /**
  * 工业级 SSE 流式响应安全处理器：
  * 1. 基于字节级行边界缓冲 (\n)，彻底免疫多字节 UTF-8 字符及 JSON 行被 TCP 分片截断的问题
- * 2. 基于“滑动窗口 + 重叠尾部保留 (Overlap Tail)”机制，防止跨 Token 切分的手机号/身份证号/敏感词漏检
- * 3. 完整保留 OpenAI/Ollama SSE 协议元数据 (id/object/created/model/role/finish_reason/usage)，确保客户端正常解析结束帧
- * 4. 支持实时脱敏改写 (Masking) 与高危违规熔断断流 (Hard Termination, finish_reason=content_filter)
+ * 2. 基于“滑动窗口 + 重叠尾部保留 (Overlap Tail)”机制，L1 实时捕获并脱敏跨 Token 敏感词
+ * 3. 在自然断句边界 (。/；/！/？/\n) 及流结束时，异步调用 L2 输出安全审核模型复核；命中高危立即熔断断流 (finish_reason=content_filter)
+ * 4. 完整保留 OpenAI/Ollama SSE 协议元数据 (id/object/created/model/role/finish_reason/usage)
  * 5. 流结束或熔断时自动聚合完整审计日志异步落库
  */
 public class SseStreamProcessor implements Function<Flux<DataBuffer>, Flux<DataBuffer>> {
@@ -35,6 +38,8 @@ public class SseStreamProcessor implements Function<Flux<DataBuffer>, Flux<DataB
     private static final String BLOCK_NOTICE = "[内容涉及敏感违规，安全策略已阻断输出]";
 
     private final PiiDetectorAndRuleEngine ruleEngine;
+    private final OutputSecurityEvaluationClient outputEvalClient;
+    private final boolean streamSentenceCheckEnabled;
     private final AuditLogService auditLogService;
     private final ObjectMapper objectMapper;
     private final DataBufferFactory bufferFactory;
@@ -60,6 +65,7 @@ public class SseStreamProcessor implements Function<Flux<DataBuffer>, Flux<DataB
     private volatile boolean outputMasked = false;
     private volatile boolean outputBlocked = false;
     private volatile CheckResult lastRiskResult = null;
+    private volatile SecurityEvalResult lastL2OutputResult = null;
     private volatile boolean auditPublished = false;
 
     public SseStreamProcessor(PiiDetectorAndRuleEngine ruleEngine,
@@ -68,7 +74,21 @@ public class SseStreamProcessor implements Function<Flux<DataBuffer>, Flux<DataB
                               DataBufferFactory bufferFactory,
                               SecurityAuditContext auditCtx,
                               AiSecurityProperties properties) {
+        this(ruleEngine, null, auditLogService, objectMapper, bufferFactory, auditCtx, properties);
+    }
+
+    public SseStreamProcessor(PiiDetectorAndRuleEngine ruleEngine,
+                              OutputSecurityEvaluationClient outputEvalClient,
+                              AuditLogService auditLogService,
+                              ObjectMapper objectMapper,
+                              DataBufferFactory bufferFactory,
+                              SecurityAuditContext auditCtx,
+                              AiSecurityProperties properties) {
         this.ruleEngine = ruleEngine;
+        this.outputEvalClient = outputEvalClient;
+        this.streamSentenceCheckEnabled = outputEvalClient != null
+                && properties.getOutputGuardService().isEnabled()
+                && properties.getOutputGuardService().isStreamSentenceCheckEnabled();
         this.auditLogService = auditLogService;
         this.objectMapper = objectMapper;
         this.bufferFactory = bufferFactory;
@@ -109,54 +129,76 @@ public class SseStreamProcessor implements Function<Flux<DataBuffer>, Flux<DataB
                 rawLineBuffer.reset();
             }
         }
+        return Flux.fromIterable(completedLines)
+                .concatMap(this::processSingleSseLine);
+    }
 
-        List<DataBuffer> outBuffers = new ArrayList<>();
-        for (String line : completedLines) {
-            if (terminated) break;
-
-            String trimmed = line.trim();
-            if (trimmed.isEmpty() || !trimmed.startsWith("data:")) {
-                continue;
-            }
-            String payload = trimmed.substring(5).trim();
-            if ("[DONE]".equals(payload)) {
-                outBuffers.addAll(flushWindow(true));
-                if (!terminated) {
-                    emitTerminalFrames(outBuffers);
-                    terminated = true;
-                }
-                break;
-            }
-
-            handleJsonPayload(payload, outBuffers);
+    private Flux<DataBuffer> processSingleSseLine(String line) {
+        if (terminated) {
+            return Flux.empty();
         }
-        return Flux.fromIterable(outBuffers);
+        String trimmed = line.trim();
+        if (trimmed.isEmpty() || !trimmed.startsWith("data:")) {
+            return Flux.empty();
+        }
+        String payload = trimmed.substring(5).trim();
+        if ("[DONE]".equals(payload)) {
+            return flushWindowAsync(true)
+                    .concatWith(Flux.defer(() -> {
+                        if (terminated) {
+                            return Flux.empty();
+                        }
+                        List<DataBuffer> tail = new ArrayList<>();
+                        emitTerminalFrames(tail);
+                        terminated = true;
+                        return Flux.fromIterable(tail);
+                    }));
+        }
+
+        String delta = extractDeltaAndMetadata(payload);
+        if (delta != null && !delta.isEmpty()) {
+            fullOriginalResponse.append(delta);
+            windowBuffer.append(delta);
+            if (isSentenceBoundary(windowBuffer)) {
+                return flushWindowAsync(true);
+            } else if (windowBuffer.length() >= maxWindowChars + overlapTailChars) {
+                return flushWindowAsync(false);
+            }
+        }
+        return Flux.empty();
     }
 
     private Flux<DataBuffer> flushRemainingOnComplete() {
         if (terminated) {
             return Flux.empty();
         }
-        List<DataBuffer> out = new ArrayList<>();
         if (rawLineBuffer.size() > 0) {
             String tailLine = rawLineBuffer.toString(StandardCharsets.UTF_8).trim();
             rawLineBuffer.reset();
             if (tailLine.startsWith("data:")) {
                 String payload = tailLine.substring(5).trim();
                 if (!"[DONE]".equals(payload)) {
-                    handleJsonPayload(payload, out);
+                    String delta = extractDeltaAndMetadata(payload);
+                    if (delta != null && !delta.isEmpty()) {
+                        fullOriginalResponse.append(delta);
+                        windowBuffer.append(delta);
+                    }
                 }
             }
         }
-        out.addAll(flushWindow(true));
-        if (!terminated) {
-            emitTerminalFrames(out);
-            terminated = true;
-        }
-        return Flux.fromIterable(out);
+        return flushWindowAsync(true)
+                .concatWith(Flux.defer(() -> {
+                    if (terminated) {
+                        return Flux.empty();
+                    }
+                    List<DataBuffer> tail = new ArrayList<>();
+                    emitTerminalFrames(tail);
+                    terminated = true;
+                    return Flux.fromIterable(tail);
+                }));
     }
 
-    private void handleJsonPayload(String jsonPayload, List<DataBuffer> outBuffers) {
+    private String extractDeltaAndMetadata(String jsonPayload) {
         try {
             JsonNode node = objectMapper.readTree(jsonPayload);
             captureMetadata(node);
@@ -175,30 +217,19 @@ public class SseStreamProcessor implements Function<Flux<DataBuffer>, Flux<DataB
                     this.streamRole = roleNode.asString();
                 }
 
-                String delta = null;
                 JsonNode deltaContent = first.path("delta").path("content");
                 if (deltaContent.isString()) {
-                    delta = deltaContent.asString();
-                } else {
-                    JsonNode textNode = first.path("text");
-                    if (textNode.isString()) {
-                        delta = textNode.asString();
-                    }
+                    return deltaContent.asString();
                 }
-
-                if (delta != null && !delta.isEmpty()) {
-                    fullOriginalResponse.append(delta);
-                    windowBuffer.append(delta);
-                    if (isSentenceBoundary(windowBuffer)) {
-                        outBuffers.addAll(flushWindow(true));
-                    } else if (windowBuffer.length() >= maxWindowChars + overlapTailChars) {
-                        outBuffers.addAll(flushWindow(false));
-                    }
+                JsonNode textNode = first.path("text");
+                if (textNode.isString()) {
+                    return textNode.asString();
                 }
             }
         } catch (Exception ignored) {
             // 忽略非标准心跳或残缺注释帧
         }
+        return null;
     }
 
     private void captureMetadata(JsonNode node) {
@@ -220,37 +251,67 @@ public class SseStreamProcessor implements Function<Flux<DataBuffer>, Flux<DataB
         }
     }
 
-    private List<DataBuffer> flushWindow(boolean flushAll) {
+    private Flux<DataBuffer> flushWindowAsync(boolean flushAll) {
         if (windowBuffer.isEmpty() || terminated) {
-            return List.of();
+            return Flux.empty();
         }
 
         String currentText = windowBuffer.toString();
-        CheckResult result = ruleEngine.checkOutput(currentText);
+        CheckResult l1Result = ruleEngine.checkOutput(currentText);
 
-        if (result.isBlocked()) {
+        if (l1Result.isBlocked()) {
             windowBuffer.setLength(0);
             terminated = true;
             outputBlocked = true;
-            lastRiskResult = result;
+            lastRiskResult = l1Result;
             fullMaskedResponse.append(BLOCK_NOTICE);
-            return List.of(
+            return Flux.just(
                     createSseDeltaBuffer(BLOCK_NOTICE),
                     createSseFinishBuffer("content_filter"),
                     wrapSseDone()
             );
         }
 
-        String processedText = result.getMaskedText();
-        if (result.isMasked()) {
+        String processedText = l1Result.getMaskedText();
+        if (l1Result.isMasked()) {
             outputMasked = true;
-            lastRiskResult = result;
+            lastRiskResult = l1Result;
         }
 
         if (flushAll || processedText.length() <= overlapTailChars) {
             windowBuffer.setLength(0);
+            // 仅在自然断句全量刷盘时异步触发 L2 输出安全模型复核，确保逐 Token 窗口保持 <5ms 低延迟
+            if (flushAll && streamSentenceCheckEnabled && !processedText.isBlank()) {
+                String traceId = auditCtx != null ? auditCtx.getTraceId() : "stream";
+                String contextPrompt = auditCtx != null ? auditCtx.getOriginalPrompt() : null;
+                return outputEvalClient.evaluateOutputAsync(traceId, processedText, contextPrompt)
+                        .flatMapMany(l2Out -> {
+                            if (l2Out.isBlocked()) {
+                                terminated = true;
+                                outputBlocked = true;
+                                lastL2OutputResult = l2Out;
+                                fullMaskedResponse.append(BLOCK_NOTICE);
+                                return Flux.just(
+                                        createSseDeltaBuffer(BLOCK_NOTICE),
+                                        createSseFinishBuffer("content_filter"),
+                                        wrapSseDone()
+                                );
+                            }
+                            String emitText = processedText;
+                            if (l2Out.isReviewOrMask()
+                                    && l2Out.getMaskedText() != null
+                                    && !l2Out.getMaskedText().isBlank()
+                                    && !l2Out.getMaskedText().equals(processedText)) {
+                                emitText = l2Out.getMaskedText();
+                                outputMasked = true;
+                                lastL2OutputResult = l2Out;
+                            }
+                            fullMaskedResponse.append(emitText);
+                            return Flux.just(createSseDeltaBuffer(emitText));
+                        });
+            }
             fullMaskedResponse.append(processedText);
-            return List.of(createSseDeltaBuffer(processedText));
+            return Flux.just(createSseDeltaBuffer(processedText));
         }
 
         // 保留重叠尾部，避免将跨分片出现的数字/词组截断在边界上
@@ -260,7 +321,7 @@ public class SseStreamProcessor implements Function<Flux<DataBuffer>, Flux<DataB
         }
         if (splitIdx <= 0) {
             // 整个窗口均为连续数字或字母，等待更多字符后再刷出
-            return List.of();
+            return Flux.empty();
         }
 
         String emitPart = processedText.substring(0, splitIdx);
@@ -268,7 +329,7 @@ public class SseStreamProcessor implements Function<Flux<DataBuffer>, Flux<DataB
         windowBuffer.setLength(0);
         windowBuffer.append(keepTail);
         fullMaskedResponse.append(emitPart);
-        return List.of(createSseDeltaBuffer(emitPart));
+        return Flux.just(createSseDeltaBuffer(emitPart));
     }
 
     private void emitTerminalFrames(List<DataBuffer> outBuffers) {
@@ -360,20 +421,34 @@ public class SseStreamProcessor implements Function<Flux<DataBuffer>, Flux<DataB
         List<String> finalRiskCodes = auditCtx.getRiskCodes();
         String finalCategory = auditCtx.getCategory();
 
-        if (outputBlocked && lastRiskResult != null) {
+        if (outputBlocked) {
             finalDisposition = "BLOCKED";
-            finalHitStage = "OUTPUT_STREAM";
-            finalRiskScore = Math.max(finalRiskScore, lastRiskResult.getRiskScore());
-            finalRiskCodes = lastRiskResult.getRiskCodes();
-            finalCategory = lastRiskResult.getCategory();
-        } else if (outputMasked && lastRiskResult != null) {
+            if (lastL2OutputResult != null && lastL2OutputResult.isBlocked()) {
+                finalHitStage = "OUTPUT_L2_STREAM";
+                finalRiskScore = Math.max(finalRiskScore, lastL2OutputResult.getRiskScore());
+                finalRiskCodes = lastL2OutputResult.toRiskCodes();
+                finalCategory = lastL2OutputResult.getCategory();
+            } else if (lastRiskResult != null) {
+                finalHitStage = "OUTPUT_STREAM";
+                finalRiskScore = Math.max(finalRiskScore, lastRiskResult.getRiskScore());
+                finalRiskCodes = lastRiskResult.getRiskCodes();
+                finalCategory = lastRiskResult.getCategory();
+            }
+        } else if (outputMasked) {
             if (!"BLOCKED".equals(finalDisposition)) {
                 finalDisposition = "MASKED";
             }
-            finalHitStage = auditCtx.isInputMasked() ? "INPUT_AND_OUTPUT_STREAM" : "OUTPUT_STREAM";
-            finalRiskScore = Math.max(finalRiskScore, lastRiskResult.getRiskScore());
-            finalRiskCodes = lastRiskResult.getRiskCodes();
-            finalCategory = lastRiskResult.getCategory();
+            if (lastL2OutputResult != null && lastL2OutputResult.isReviewOrMask()) {
+                finalHitStage = auditCtx.isInputMasked() ? "INPUT_AND_OUTPUT_L2_STREAM" : "OUTPUT_L2_STREAM";
+                finalRiskScore = Math.max(finalRiskScore, lastL2OutputResult.getRiskScore());
+                finalRiskCodes = lastL2OutputResult.toRiskCodes();
+                finalCategory = lastL2OutputResult.getCategory();
+            } else if (lastRiskResult != null) {
+                finalHitStage = auditCtx.isInputMasked() ? "INPUT_AND_OUTPUT_STREAM" : "OUTPUT_STREAM";
+                finalRiskScore = Math.max(finalRiskScore, lastRiskResult.getRiskScore());
+                finalRiskCodes = lastRiskResult.getRiskCodes();
+                finalCategory = lastRiskResult.getCategory();
+            }
         }
 
         long gatewayMs = (System.nanoTime() - auditCtx.getStartTimeNanos()) / 1_000_000;

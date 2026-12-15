@@ -15,6 +15,7 @@ public class AiSecurityProperties {
     private RiskAction piiInputAction = RiskAction.MASK;
     private RiskAction piiOutputAction = RiskAction.MASK;
     private GuardService guardService = new GuardService();
+    private OutputGuardService outputGuardService = new OutputGuardService();
     private InstructionHierarchy instructionHierarchy = new InstructionHierarchy();
     private StreamAudit streamAudit = new StreamAudit();
     private Audit audit = new Audit();
@@ -29,7 +30,7 @@ public class AiSecurityProperties {
     public static class GuardService {
         private boolean enabled = true;
         private String url = "http://localhost:8000/v1/security/evaluate";
-        private long timeoutMs = 200;
+        private long timeoutMs = 500;
         private double blockThreshold = 0.65;
         private double reviewThreshold = 0.45;
         private FallbackMode fallbackMode = FallbackMode.FAIL_OPEN;
@@ -46,6 +47,31 @@ public class AiSecurityProperties {
         public void setReviewThreshold(double reviewThreshold) { this.reviewThreshold = reviewThreshold; }
         public FallbackMode getFallbackMode() { return fallbackMode; }
         public void setFallbackMode(FallbackMode fallbackMode) { this.fallbackMode = fallbackMode; }
+    }
+
+    public static class OutputGuardService {
+        private boolean enabled = true;
+        private String url = "http://localhost:8000/v1/security/evaluate-output";
+        private long timeoutMs = 500;
+        private double blockThreshold = 0.70;
+        private double reviewThreshold = 0.45;
+        private FallbackMode fallbackMode = FallbackMode.FAIL_OPEN;
+        private boolean streamSentenceCheckEnabled = true;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getUrl() { return url; }
+        public void setUrl(String url) { this.url = url; }
+        public long getTimeoutMs() { return timeoutMs; }
+        public void setTimeoutMs(long timeoutMs) { this.timeoutMs = timeoutMs; }
+        public double getBlockThreshold() { return blockThreshold; }
+        public void setBlockThreshold(double blockThreshold) { this.blockThreshold = blockThreshold; }
+        public double getReviewThreshold() { return reviewThreshold; }
+        public void setReviewThreshold(double reviewThreshold) { this.reviewThreshold = reviewThreshold; }
+        public FallbackMode getFallbackMode() { return fallbackMode; }
+        public void setFallbackMode(FallbackMode fallbackMode) { this.fallbackMode = fallbackMode; }
+        public boolean isStreamSentenceCheckEnabled() { return streamSentenceCheckEnabled; }
+        public void setStreamSentenceCheckEnabled(boolean streamSentenceCheckEnabled) { this.streamSentenceCheckEnabled = streamSentenceCheckEnabled; }
     }
 
     public static class InstructionHierarchy {
@@ -106,6 +132,8 @@ public class AiSecurityProperties {
     public void setPiiOutputAction(RiskAction piiOutputAction) { this.piiOutputAction = piiOutputAction; }
     public GuardService getGuardService() { return guardService; }
     public void setGuardService(GuardService guardService) { this.guardService = guardService; }
+    public OutputGuardService getOutputGuardService() { return outputGuardService; }
+    public void setOutputGuardService(OutputGuardService outputGuardService) { this.outputGuardService = outputGuardService; }
     public InstructionHierarchy getInstructionHierarchy() { return instructionHierarchy; }
     public void setInstructionHierarchy(InstructionHierarchy instructionHierarchy) { this.instructionHierarchy = instructionHierarchy; }
     public StreamAudit getStreamAudit() { return streamAudit; }

@@ -38,15 +38,24 @@ ai:
     # L1 敏感信息处置策略: MASK (脱敏改写后放行) | BLOCK (直接阻断)
     pii-input-action: MASK
     pii-output-action: MASK
-    # L2 语义安全小模型服务配置 (对接 Python FastAPI server.py)
+    # L2 输入侧语义安全小模型服务配置 (对接 Python FastAPI server.py + Llama-Prompt-Guard-2)
     guard-service:
       enabled: true
       url: http://localhost:8000/v1/security/evaluate
-      timeout-ms: 200
+      timeout-ms: 500
       block-threshold: 0.65
       review-threshold: 0.45
       # 逃生模式: FAIL_OPEN (检测服务异常时旁路放行+仅保留L1) | FAIL_SAFE (严格阻断)
       fallback-mode: FAIL_OPEN
+    # L2 输出侧语义安全审核服务配置 (非流式全文 + 流式句末异步复核)
+    output-guard-service:
+      enabled: true
+      url: http://localhost:8000/v1/security/evaluate-output
+      timeout-ms: 500
+      block-threshold: 0.70
+      review-threshold: 0.45
+      fallback-mode: FAIL_OPEN
+      stream-sentence-check-enabled: true
     # L3 指令特权封装 (OpenAI Instruction Hierarchy)
     instruction-hierarchy:
       enabled: true
@@ -60,14 +69,15 @@ ai:
       audit-pass-requests: false
       batch-size: 50
       batch-timeout-ms: 1000
-      # 有界背压缓冲队列上限，防止数据库长期不可用导致 OOM
+      # 有界背压队列容量上限，防止数据库长期故障导致内存 OOM
       max-queue-capacity: 10000
       # 16字节 (128位) Hex 密钥，生产环境请通过 KMS/环境变量注入
       sm4-hex-key: "0123456789abcdeffedcba9876543210"
-    # 管理端点 (/admin/**) 鉴权配置；生产环境请通过环境变量 AI_ADMIN_TOKEN 注入高强度密钥
+    # 管理运维端点 (/admin/**) 鉴权配置
     admin:
       auth-enabled: true
-      api-token: ${AI_ADMIN_TOKEN:change-me-admin-token-2026}
+      # 生产环境请务必通过环境变量 AI_ADMIN_TOKEN 覆盖
+      api-token: "${AI_ADMIN_TOKEN:change-me-admin-token-2026}"
     # 自定义敏感词黑名单 (支持热更新扩展)
     custom-block-words:
       - 内部机密薪酬表
